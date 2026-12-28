@@ -1,0 +1,96 @@
+<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bán hàng SOA</title>
+<style>
+body{font:15px system-ui,sans-serif;max-width:860px;margin:auto;padding:16px}
+section{border:1px solid #ccc;border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}
+table{width:100%;border-collapse:collapse}td,th{padding:6px;border-bottom:1px solid #ddd;text-align:left}
+input,button{font:inherit;padding:6px;margin:2px}input[type=number]{width:70px}
+#msg{position:sticky;top:0;background:#fff3c4;padding:8px}#msg:empty{display:none}
+</style></head><body>
+<h1>Hệ thống bán hàng</h1><div id="msg"></div>
+<section id="login"><input id="u" value="admin" placeholder="userName"><input id="p" type="password" placeholder="password"><button onclick="run(login)">Đăng nhập</button></section>
+<div id="app" hidden>
+<section><h2>1. Chọn sản phẩm</h2><table id="products"></table></section>
+<section><h2>2. Đặt hàng</h2><input id="name" placeholder="Tên khách hàng"><input id="email" placeholder="Email"><button onclick="run(order)">Đặt hàng</button></section>
+<section><h2>3. Đơn hàng</h2><table id="orders"></table></section>
+<section><h2>4. Thống kê</h2><table id="ro"></table><br><table id="rp"></table></section>
+</div>
+<script>
+const h = location.hostname || 'localhost';
+const AUTH = `http://${h}:3000`, PRODUCT = `http://${h}:3001`, ORDER = `http://${h}:3002`, REPORT = `http://${h}:3003`;
+let token = '';
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+const money = (v) => Number(v).toLocaleString('vi-VN');
+const table = (id, head, rows) => $(id).innerHTML =
+  `<tr>${head.map((x) => `<th>${x}</th>`).join('')}</tr>` +
+  rows.map((r) => `<tr>${r.map((x) => `<td>${x}</td>`).join('')}</tr>`).join('');
+
+async function api(url, method = 'GET', body) {
+  const res = await fetch(url, { method, body: body && JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error([data.message].flat().join(', ') || `Lỗi ${res.status}`);
+  return data;
+}
+let busy = false;
+async function run(fn) {
+  if (busy) return;
+  busy = true; $('msg').textContent = 'Đang xử lý...';
+  try { $('msg').textContent = (await fn()) || ''; } catch (e) { $('msg').textContent = e.message; }
+  busy = false;
+}
+async function login() {
+  token = (await api(`${AUTH}/login`, 'POST', { userName: $('u').value, password: $('p').value })).accessToken;
+  $('login').hidden = true; $('app').hidden = false;
+  await load();
+}
+async function load() {
+  const products = await api(`${PRODUCT}/products`);
+  table('products', ['Tên', 'Giá', 'Còn', 'Số lượng mua'], products.map((p) => [esc(p.name), money(p.price), p.quantity,
+    `<input type="number" min="0" max="${p.quantity}" value="0" data-id="${p.id}">`]));
+  const orders = await api(`${ORDER}/orders`);
+  table('orders', ['Mã', 'Khách', 'Tổng', 'Trạng thái', ''], orders.map((o) => [o.id, esc(o.customerName), money(o.totalAmount), o.status,
+    o.status === 'pending'
+      ? `<button onclick="run(() => setStatus(${o.id}, 'completed'))">Thanh toán &amp; giao</button><button onclick="run(() => setStatus(${o.id}, 'cancelled'))">Hủy</button>`
+      : o.status === 'completed' ? `<button onclick="run(() => report(${o.id}))">Tạo báo cáo</button>` : '']));
+  try {
+    const ro = await api(`${REPORT}/reports/orders`);
+    table('ro', ['Đơn', 'Doanh thu', 'Giá vốn', 'Lợi nhuận'], ro.map((r) => [r.order_id, money(r.total_revenue), money(r.total_cost), money(r.total_profit)]));
+    const rp = await api(`${REPORT}/reports/products`);
+    table('rp', ['Mã SP', 'Đã bán', 'Doanh thu', 'Giá vốn', 'Lợi nhuận'], rp.map((r) => [r.product_id, r.total_sold, money(r.revenue), money(r.cost), money(r.profit)]));
+  } catch (e) { $('ro').textContent = 'Chưa tải được báo cáo: ' + e.message; }
+}
+async function order() {
+  const items = [...document.querySelectorAll('[data-id]')]
+    .map((i) => ({ product_id: Number(i.dataset.id), quantity: Number(i.value) })).filter((i) => i.quantity > 0);
+  if (!items.length) throw new Error('Hãy chọn ít nhất một sản phẩm');
+  const o = await api(`${ORDER}/orders`, 'POST', { customer_name: $('name').value, customer_email: $('email').value, items });
+  for (const i of items) await api(`${ORDER}/order_items`, 'POST', { order_id: o.id, ...i });
+  for (const i of items) {
+    const p = await api(`${PRODUCT}/products/${i.product_id}`);
+    await api(`${PRODUCT}/products/${i.product_id}`, 'PUT', { quantity: p.quantity - i.quantity });
+  }
+  await load();
+  return `Đã tạo đơn hàng #${o.id}`;
+}
+async function setStatus(id, status) {
+  await api(`${ORDER}/orders/${id}`, 'PUT', { status });
+  if (status === 'cancelled') { // hoàn lại kho
+    for (const i of (await api(`${ORDER}/orders/${id}`)).items) {
+      const p = await api(`${PRODUCT}/products/${i.productId}`);
+      await api(`${PRODUCT}/products/${i.productId}`, 'PUT', { quantity: p.quantity + i.quantity });
+    }
+  }
+  await load();
+  return `Đơn #${id}: ${status}`;
+}
+async function report(orderId) {
+  if ((await api(`${REPORT}/reports/orders`)).some((r) => r.order_id === orderId)) return 'Đơn này đã có báo cáo';
+  const r = await api(`${REPORT}/reports/orders`, 'POST', { orderId });
+  const { items } = await api(`${ORDER}/orders/${orderId}`);
+  for (const productId of new Set(items.map((i) => i.productId)))
+    await api(`${REPORT}/reports/products`, 'POST', { orderReportId: r.id, productId });
+  await load();
+  return `Đã tạo báo cáo cho đơn #${orderId}`;
+}
+</script></body></html>
